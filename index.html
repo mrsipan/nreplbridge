@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Squint REPL & Playground</title>
+    <style>
+        body { font-family: 'Courier New', Courier, monospace; background: #1e1e1e; color: #d4d4d4; padding: 20px; display: flex; gap: 20px;}
+        .panel { flex: 1; display: flex; flex-direction: column; }
+        h1, h2 { color: #569cd6; border-bottom: 1px solid #333; padding-bottom: 10px; margin-top: 0;}
+
+        /* The REPL Log */
+        #log { background: #2d2d2d; padding: 15px; height: 60vh; overflow-y: auto; border-radius: 5px; white-space: pre-wrap;}
+        .highlight { color: #ce9178; }
+
+        /* The Visual Playground */
+        #app-wrapper { background: #ffffff; color: #000000; padding: 20px; border-radius: 5px; height: 60vh; overflow-y: auto; box-shadow: inset 0 0 10px rgba(0,0,0,0.1);}
+    </style>
+    <script type="importmap">
+      {
+        "imports": {
+          "squint-cljs/": "https://unpkg.com/squint-cljs/"
+        }
+      }
+    </script>
+</head>
+<body>
+    <div class="panel">
+        <h1 id="status">Connecting to Bridge...</h1>
+        <div id="log">Waiting for commands from REST API...</div>
+    </div>
+
+    <div class="panel">
+        <h2>Live DOM Playground</h2>
+        <div id="app-wrapper">
+            <div id="app">
+                <i>Run a command to render UI here...</i>
+            </div>
+        </div>
+    </div>
+
+
+<script type="module">
+        import { compileString } from 'https://unpkg.com/squint-cljs/index.js';
+        import * as core from 'https://unpkg.com/squint-cljs/core.js';
+
+        window.squint_core = core;
+        const uiLog = document.getElementById('log');
+        const ws = new WebSocket(`ws://127.0.0.1:5757${window.location.search}`);
+        const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
+
+        let currentStdOut = "";
+        let currentStdErr = "";
+        const origLog = console.log;
+        const origErr = console.error;
+
+        console.log = (...args) => { currentStdOut += args.join(" ") + "\n"; origLog(...args); };
+        console.error = (...args) => { currentStdErr += args.join(" ") + "\n"; origErr(...args); };
+
+        // --- NEW: ClojureScript Form Splitter ---
+        function splitForms(cljs) {
+            let forms = [];
+            let depth = 0;
+            let inString = false;
+            let inComment = false;
+            let escape = false;
+            let current = "";
+
+            for (let i = 0; i < cljs.length; i++) {
+                let c = cljs[i];
+                current += c;
+
+                if (inComment) {
+                    if (c === '\n') inComment = false;
+                } else if (inString) {
+                    if (escape) escape = false;
+                    else if (c === '\\') escape = true;
+                    else if (c === '"') inString = false;
+                } else {
+                    if (c === ';') inComment = true;
+                    else if (c === '"') inString = true;
+                    else if (c === '(' || c === '[' || c === '{') depth++;
+                    else if (c === ')' || c === ']' || c === '}') depth--;
+                }
+
+                if (depth === 0 && !inString && !inComment) {
+                    if (current.trim()) forms.push(current.trim());
+                    current = "";
+                }
+            }
+            if (current.trim()) forms.push(current.trim());
+            return forms;
+        }
+
+        ws.onopen = () => { document.getElementById('status').innerText = "REPL Ready (Connected)"; };
+        ws.onclose = () => { document.getElementById('status').innerText = "Disconnected"; };
+
+        ws.onmessage = async (e) => {
+            try {
+                const parsed = JSON.parse(e.data);
+                if (parsed.type === "heartbeat") return;
+
+                const reqId = parsed.id;
+                const code = parsed.code;
+                if (!code) return;
+
+                uiLog.innerHTML += `\nEvaluating ID [${reqId}]:\n`;
+
+                // 1. Break the code into individual statements
+                const forms = splitForms(code);
+
+                // 2. Evaluate statements sequentially
+                for (let i = 0; i < forms.length; i++) {
+                    let form = forms[i];
+                    currentStdOut = "";
+                    currentStdErr = "";
+
+                    try {
+                        let jsCode = compileString(form, { context: 'return', repl: true, 'elide-exports': true, core_module: 'squint_core' });
+                        jsCode = jsCode.replace(/var\s+([a-zA-Z0-9_$]+)\s*=/g, 'window.$1 =');
+
+                        const runner = new AsyncFunction(jsCode);
+                        const result = await runner();
+
+                        let serializedValue = "nil";
+                        if (result !== undefined && result !== null) {
+                            try { serializedValue = typeof result === 'object' ? JSON.stringify(result) : String(result); }
+                            catch (serErr) { serializedValue = `[Unserializable]`; }
+                        }
+
+                        // Send intermediate result for THIS statement
+                        ws.send(JSON.stringify({ id: reqId, form: form, value: serializedValue, out: currentStdOut, err: currentStdErr, ex: null, status: ["evaluating"] }));
+                        uiLog.innerHTML += `<span class="highlight">${form}</span>\n> ${serializedValue}\n`;
+
+                    } catch (err) {
+                        origErr("REPL ERROR:", err);
+                        ws.send(JSON.stringify({ id: reqId, form: form, value: null, out: currentStdOut, err: currentStdErr, ex: err.message, status: ["eval-error"] }));
+                        uiLog.innerHTML += `<span class="highlight">${form}</span>\n<span style="color:red">Error: ${err.message}</span>\n`;
+                        break; // Stop evaluating subsequent forms if one crashes
+                    }
+                }
+
+                // 3. Send final completion signal
+                ws.send(JSON.stringify({ id: reqId, status: ["done"] }));
+                uiLog.scrollTop = uiLog.scrollHeight;
+
+            } catch (err) {
+                console.error("FATAL MSG ERROR:", err);
+            }
+        };
+    </script>
+
+
+
+</body>
+</html>
